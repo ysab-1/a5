@@ -36,7 +36,7 @@ let nextId = 0;
         (input)="onInput($any($event.target).value)"
         (keydown)="onKey($event)"
         (focus)="onFocus()"
-        (blur)="close()"
+        (blur)="onBlur()"
       />
 
       @if (open()) {
@@ -92,6 +92,8 @@ let nextId = 0;
       max-width: min(560px, calc(100vw - 2 * var(--gutter)));
       margin: 0;
       padding: 6px;
+      max-height: min(60vh, 440px);
+      overflow-y: auto;
       list-style: none;
       border-radius: 14px;
       background-color: rgba(225, 220, 208, 0.94);
@@ -165,10 +167,20 @@ export class DestinationInputComponent {
     if (this.items().length > 0 && this.value().trim().length >= 2) this.open.set(true);
   }
 
-  close(): void {
+  onBlur(): void {
     this.focused = false;
+    this.close();
+  }
+
+  /** Hides the list. (Must not touch `focused`: the box is still focused while you keep typing.) */
+  close(): void {
     this.open.set(false);
     this.active.set(-1);
+  }
+
+  /** Keeps the highlighted option visible when the list scrolls. */
+  private scrollToActive(): void {
+    setTimeout(() => document.getElementById(this.activeId() ?? '')?.scrollIntoView({ block: 'nearest' }));
   }
 
   choose(s: Suggestion): void {
@@ -186,12 +198,14 @@ export class DestinationInputComponent {
         e.preventDefault();
         this.open.set(true);
         this.active.set((this.active() + 1) % n);
+        this.scrollToActive();
         break;
       case 'ArrowUp':
         if (!n) return;
         e.preventDefault();
         this.open.set(true);
         this.active.set(this.active() <= 0 ? n - 1 : this.active() - 1);
+        this.scrollToActive();
         break;
       case 'Enter':
         if (this.open() && this.active() >= 0) {

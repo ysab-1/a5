@@ -113,7 +113,11 @@ async function getCams(state) {
     headers: { 'User-Agent': UA },
     signal: AbortSignal.timeout(20_000),
   });
-  if (!res.ok) throw new Error(`cams.json ${res.status}`);
+  if (!res.ok) {
+    const err = new Error(`cams.json ${res.status}`);
+    err.status = res.status;
+    throw err;
+  }
   const cams = (await res.json()).cams || [];
   camCache.set(state, { at: Date.now(), cams });
   return cams;
@@ -204,27 +208,46 @@ async function search(raw, wanted, deps = { getCams, geocode }) {
 /* ---------- autocomplete ---------- */
 
 const INDEX_TTL = 30 * 60_000;
+const MAX_SUGGESTIONS = 10;
 // every state's cameras, loaded once in the background so suggestions can search across all of them
-const index = { at: 0, loading: null, byState: new Map() };
+const index = { at: 0, loading: null, byState: new Map(), failed: new Set() };
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+/** Loads one state into the index, retrying a couple of times if the API hiccups. */
+async function loadState(s) {
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    try {
+      index.byState.set(s, (await getCams(s)).filter((c) => c.live_status !== 'dead'));
+      index.failed.delete(s);
+      return;
+    } catch (err) {
+      if (err.status === 400 || err.status === 404) {
+        index.byState.set(s, []); // the API simply doesn't carry this state
+        index.failed.delete(s);
+        return;
+      }
+      if (attempt === 3) {
+        index.failed.add(s);
+        console.warn(`autocomplete index: could not load ${s} (${err.message || err})`);
+      } else {
+        await sleep(700 * attempt);
+      }
+    }
+  }
+}
 
 function warmIndex() {
   if (index.loading) return index.loading;
   if (index.at && Date.now() - index.at < INDEX_TTL) return Promise.resolve();
   index.loading = (async () => {
-    const queue = [...CODES];
-    let failed = false;
-    const worker = async () => {
-      while (queue.length) {
-        const s = queue.shift();
-        try {
-          index.byState.set(s, (await getCams(s)).filter((c) => c.live_status !== 'dead'));
-        } catch {
-          failed = true; // keep any older copy; retry sooner
-        }
-      }
-    };
-    await Promise.all([worker(), worker(), worker()]);
-    index.at = failed ? Date.now() - INDEX_TTL + 2 * 60_000 : Date.now();
+    // a quick retry round only re-loads the states that failed; otherwise load everything
+    const queue = index.failed.size && index.byState.size ? [...index.failed] : [...CODES];
+    await Promise.all(
+      Array.from({ length: 4 }, async () => {
+        while (queue.length) await loadState(queue.shift());
+      }),
+    );
+    index.at = index.failed.size ? Date.now() - INDEX_TTL + 2 * 60_000 : Date.now();
   })().finally(() => {
     index.loading = null;
   });
@@ -245,12 +268,15 @@ async function lookupCities(q) {
   try {
     const url = new URL('https://photon.komoot.io/api/');
     url.searchParams.set('q', q);
-    url.searchParams.set('limit', '8');
+    url.searchParams.set('limit', '20'); // many hits are not US cities, so ask for plenty and filter
     url.searchParams.set('lang', 'en');
     url.searchParams.set('bbox', '-179,18,-66,72');
     url.searchParams.set('osm_tag', 'place');
     const res = await fetch(url, { headers: { 'User-Agent': UA }, signal: AbortSignal.timeout(2500) });
-    if (!res.ok) return [];
+    if (!res.ok) {
+      console.warn(`city lookup: photon answered ${res.status}`);
+      return [];
+    }
     const out = [];
     const seen = new Set();
     for (const f of (await res.json()).features || []) {
@@ -265,7 +291,8 @@ async function lookupCities(q) {
     if (cityCache.size > 500) cityCache.clear();
     cityCache.set(key, out);
     return out;
-  } catch {
+  } catch (err) {
+    console.warn(`city lookup failed: ${err.message || err}`);
     return [];
   }
 }
@@ -284,7 +311,12 @@ function buildSuggestions(raw, byState, cities, filterStates) {
   if (ql.length < 2) return [];
   const qTokens = tokens(ql);
   if (!qTokens.length) return [];
-  const hasCams = (code) => !filterStates || (byState.get(code) || []).length > 0;
+  // hide a city only when we KNOW its state has no cameras; a state that failed to load stays visible
+  const hasCams = (code) => {
+    if (!filterStates) return true;
+    const cams = byState.get(code);
+    return !cams || cams.length > 0;
+  };
   const out = [];
   const seen = new Set();
   const add = (s) => {
@@ -295,8 +327,17 @@ function buildSuggestions(raw, byState, cities, filterStates) {
     }
   };
 
-  // cities
-  for (const c of cities.filter((c) => hasCams(c.code)).slice(0, 2)) {
+  // cities: exact match first, then names starting with what was typed, then fuzzy matches (typos)
+  const cityRank = (c) => {
+    const n = c.name.toLowerCase();
+    return n === ql ? 0 : n.startsWith(ql) ? 1 : 2;
+  };
+  const rankedCities = cities
+    .filter((c) => hasCams(c.code))
+    .map((c, i) => ({ c, i }))
+    .sort((a, b) => cityRank(a.c) - cityRank(b.c) || a.i - b.i)
+    .map((x) => x.c);
+  for (const c of rankedCities.slice(0, 4)) {
     add({ kind: 'City', label: c.name, region: titleCase(NAME_BY_CODE[c.code]), query: `${c.name}, ${c.code}` });
   }
 
@@ -321,7 +362,7 @@ function buildSuggestions(raw, byState, cities, filterStates) {
   }
   [...routes.entries()]
     .sort((a, b) => b[1] - a[1])
-    .slice(0, 2)
+    .slice(0, 3)
     .forEach(([k]) => {
       const [code, route] = k.split('|');
       add({ kind: 'Highway', label: route, region: titleCase(NAME_BY_CODE[code]), query: `${route}, ${code}` });
@@ -340,18 +381,24 @@ function buildSuggestions(raw, byState, cities, filterStates) {
   }
   locations.sort((a, b) => a.rank - b.rank || a.c.name.localeCompare(b.c.name));
   for (const { c, code } of locations) {
-    if (out.length >= 8) break;
+    if (out.length >= MAX_SUGGESTIONS) break;
     add({ kind: 'Location', label: c.name, region: titleCase(NAME_BY_CODE[code]), query: `${c.name}, ${code}` });
   }
-  return out.slice(0, 8);
+  return out.slice(0, MAX_SUGGESTIONS);
 }
 
-async function suggest(raw) {
+async function suggest(raw, debug = false) {
   const q = String(raw || '').trim();
-  if (q.length < 2) return [];
+  if (q.length < 2) return debug ? { suggestions: [] } : [];
+  // first request after startup: give the all-states index a few seconds to finish loading
+  const ready = index.at ? Promise.resolve() : Promise.race([warmIndex(), sleep(8000)]);
   warmIndex().catch(() => {});
-  const cities = q.length >= 3 ? await lookupCities(q) : [];
-  return buildSuggestions(q, index.byState, cities, index.at > 0);
+  const [, cities] = await Promise.all([ready.catch(() => {}), q.length >= 3 ? lookupCities(q) : []]);
+  const suggestions = buildSuggestions(q, index.byState, cities, index.at > 0);
+  // ?debug=1 shows what the city lookup returned and how far the index got
+  return debug
+    ? { suggestions, citiesFromPhoton: cities, statesLoaded: index.byState.size, failedStates: [...index.failed] }
+    : suggestions;
 }
 
 /* ---------- http ---------- */
@@ -365,8 +412,19 @@ const server = http.createServer(async (req, res) => {
   res.setHeader('Access-Control-Allow-Origin', '*');
   const url = new URL(req.url, 'http://localhost');
   try {
+    if (url.pathname === '/api/status') {
+      // handy for checking: has the all-states index finished, and how many cameras did each state give?
+      const states = Object.fromEntries([...index.byState].map(([s, cams]) => [s, cams.length]));
+      return sendJson(res, 200, {
+        indexReady: index.at > 0 && index.byState.size > 0,
+        statesLoaded: index.byState.size,
+        statesWithCameras: Object.values(states).filter((n) => n > 0).length,
+        failedStates: [...index.failed],
+        states,
+      });
+    }
     if (url.pathname === '/api/suggest') {
-      return sendJson(res, 200, await suggest(url.searchParams.get('q')));
+      return sendJson(res, 200, await suggest(url.searchParams.get('q'), url.searchParams.get('debug') === '1'));
     }
     if (url.pathname === '/api/search') {
       return sendJson(res, 200, await search(url.searchParams.get('q'), url.searchParams.get('n')));
@@ -399,4 +457,4 @@ if (require.main === module) {
   });
 }
 
-module.exports = { parseQuery, textMatch, search, norm, buildSuggestions };
+module.exports = { parseQuery, textMatch, search, norm, buildSuggestions, suggest, index };
