@@ -6,7 +6,7 @@ const ordinal = (d: number): string => {
   return `${d}${({ 1: 'st', 2: 'nd', 3: 'rd' } as Record<number, string>)[d % 10] ?? 'th'}`;
 };
 
-/** Clock time, weekday and date of an instant in one time zone (the user's own if `timeZone` is omitted). */
+/** Clock time, weekday and date of an instant in one time zone (the viewer's own if `timeZone` is omitted). */
 function clock(d: Date, timeZone?: string) {
   const zone = timeZone ? { timeZone } : {};
   const tidy = (t: string) => t.replace(/[\u00a0\u202f]/g, ' ');
@@ -24,9 +24,9 @@ function clock(d: Date, timeZone?: string) {
 }
 
 /**
- * "seattle, wa at 5:57 PM PST, tuesday, december 1st" when the city's clock and the user's clock agree,
- * otherwise "seattle, wa at 5:57 PM PST (8:57 PM EST your time), tuesday, december 1st".
- * (If the viewer's day is different from the city's, their weekday is added: "(2:30 AM EST your time, wednesday)".)
+ * "seattle, wa at 5:57 PM PST, tuesday, december 1st" when the city's clock and the viewer's clock agree,
+ * otherwise "seattle, wa at 11:15 PM CST / 8:15 PM PST, tuesday, december 1st" (city first, then the viewer).
+ * If the viewer's date is different from the city's, it adds "+1 day" or "-1 day": "11:30 PM PST / 2:30 AM EST +1 day".
  */
 export function formatMomentTitle(moment: Moment): string {
   const d = moment.capturedAt;
@@ -36,7 +36,7 @@ export function formatMomentTitle(moment: Moment): string {
     try {
       city = clock(d, moment.timeZone);
     } catch {
-      /* unknown zone name: fall back to the user's clock */
+      /* unknown zone name: fall back to the viewer's clock */
     }
   }
 
@@ -46,7 +46,10 @@ export function formatMomentTitle(moment: Moment): string {
   const cityTime = `${city.time} ${city.abbr}`.trim();
   let yours = '';
   if (!sameClock) {
-    yours = ` (${mine.time} ${mine.abbr}`.trimEnd() + ' your time' + (sameDay ? '' : `, ${mine.weekday}`) + ')';
+    // when the viewer's date differs from the city's, say which way ("+1 day" = their date is the next one)
+    const WEEK = ['sunday', 'monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday'];
+    const ahead = (WEEK.indexOf(mine.weekday) - WEEK.indexOf(city.weekday) + 7) % 7 === 1;
+    yours = ` / ${`${mine.time} ${mine.abbr}`.trim()}${sameDay ? '' : ahead ? ' +1 day' : ' -1 day'}`;
   }
   return `${moment.label} at ${cityTime}${yours}, ${city.weekday}, ${city.month} ${ordinal(city.day)}`;
 }
