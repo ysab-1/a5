@@ -64,6 +64,8 @@ export class MomentService {
       const code = err instanceof HttpErrorResponse ? err.error?.error : null;
       if (code === 'needs_state') {
         this.fail('destination', 'add a state so we know where to look, like “i-5, wa” or “aurora ave, wa”.');
+      } else if (code === 'rate_limited') {
+        this.fail('destination', 'the camera service is busy right now. give it a minute and try again.');
       } else {
         this.fail('destination', 'we couldn’t reach the cameras just now. is the relay server running? try again in a moment.');
       }

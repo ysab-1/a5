@@ -103,24 +103,124 @@ const liveFirst = (a, b) =>
 
 /* ---------- upstream calls (cached briefly) ---------- */
 
-const camCache = new Map(); // state -> { at, cams }
+const camCache = new Map(); // state -> { at, data }   (capped at ~200 cameras by the API)
+const entityCache = new Map(); // state -> { at, data }  (named places: cities, bridges, passes, corridors...)
+const entityCamCache = new Map(); // entity slug -> { at, data }
+const inflight = new Map(); // path -> Promise, so two callers share one request
 const geoCache = new Map(); // "place|state" -> result
+const CAM_TTL = 15 * 60_000; // camera lists barely change, so don't re-ask the API every minute
+const ENTITY_TTL = 30 * 60_000;
+let cooldownUntil = 0; // after a 429 we stop calling the API until this time
 
-async function getCams(state) {
-  const hit = camCache.get(state);
-  if (hit && Date.now() - hit.at < 60_000) return hit.cams;
-  const res = await fetch(`${BASE}/api/cams.json?state=${encodeURIComponent(state)}`, {
-    headers: { 'User-Agent': UA },
-    signal: AbortSignal.timeout(20_000),
-  });
-  if (!res.ok) {
-    const err = new Error(`cams.json ${res.status}`);
-    err.status = res.status;
+async function apiGet(path, asText = false) {
+  if (Date.now() < cooldownUntil) {
+    const err = new Error(`${path} 429 (cooling down)`);
+    err.status = 429;
+    err.error = 'rate_limited';
     throw err;
   }
-  const cams = (await res.json()).cams || [];
-  camCache.set(state, { at: Date.now(), cams });
+  const res = await fetch(`${BASE}${path}`, { headers: { 'User-Agent': UA }, signal: AbortSignal.timeout(20_000) });
+  if (!res.ok) {
+    const err = new Error(`${path} ${res.status}`);
+    err.status = res.status;
+    err.error = res.status === 429 ? 'rate_limited' : 'upstream';
+    if (res.status === 429) {
+      const wait = Number(res.headers.get('retry-after'));
+      cooldownUntil = Date.now() + (wait > 0 ? wait * 1000 : 2 * 60_000);
+    }
+    throw err;
+  }
+  return asText ? res.text() : res.json();
+}
+
+/** Cached, de-duplicated API call. Falls back to an old cached copy if the API errors. */
+async function cachedApi(cache, key, ttl, path, pick, asText = false) {
+  const hit = cache.get(key);
+  if (hit && Date.now() - hit.at < ttl) return hit.data;
+  if (inflight.has(path)) return inflight.get(path);
+  const job = (async () => {
+    try {
+      const data = pick(await apiGet(path, asText));
+      cache.set(key, { at: Date.now(), data });
+      return data;
+    } catch (err) {
+      if (hit) return hit.data; // an old list beats no list
+      throw err;
+    }
+  })().finally(() => inflight.delete(path));
+  inflight.set(path, job);
+  return job;
+}
+
+const getCams = (state) =>
+  cachedApi(camCache, state, CAM_TTL, `/api/cams.json?state=${encodeURIComponent(state)}`, (j) => j.cams || []);
+const getEntities = (state) =>
+  cachedApi(entityCache, state, ENTITY_TTL, `/api/entities.json?state=${encodeURIComponent(state)}`, (j) => j.entities || []);
+const getEntityCams = (slug) =>
+  cachedApi(entityCamCache, slug, CAM_TTL, `/api/cams.json?entity=${encodeURIComponent(slug)}`, (j) => j.cams || []);
+
+/*
+ * City entities can't be fetched through the API (entity=san-francisco-ca is a 404), but each city has a page
+ * listing the ~60 cameras closest to downtown. Live cameras on that page have an <img src=".../img/<id>.jpg">
+ * with a name in the alt text; offline ones have no image. So we read the cameras from the page.
+ */
+const pageCache = new Map(); // page path -> { at, data }
+
+const decodeHtml = (t) =>
+  t
+    .replace(/&amp;/g, '&')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&#0*39;|&apos;/g, "'")
+    .replace(/&#x([0-9a-f]+);/gi, (_, h) => String.fromCharCode(parseInt(h, 16)))
+    .replace(/&#(\d+);/g, (_, d) => String.fromCharCode(Number(d)));
+
+/** Pulls the live cameras out of a city page's HTML. Pure function, easy to test. */
+function parseCamPage(html) {
+  // just the agency name (letters, digits, spaces), so it can never swallow surrounding markup or JSON
+  const attribution = (/Camera:\s*([A-Za-z0-9&.'\- ]{1,50})/.exec(html) || [])[1];
+  const cams = [];
+  const seen = new Set();
+  for (const tag of String(html).match(/<img\b[^>]*>/gi) || []) {
+    const id = /\/img\/(\d+)\.jpg/.exec(tag);
+    if (!id || seen.has(id[1])) continue;
+    seen.add(id[1]);
+    const alt = /\balt="([^"]*)"/i.exec(tag);
+    const name = alt ? decodeHtml(alt[1]).replace(/\s+live camera view\s*$/i, '').trim() : '';
+    cams.push({
+      id: Number(id[1]),
+      name: name || `camera ${id[1]}`,
+      attribution: attribution && attribution.trim() ? `Camera: ${decodeHtml(attribution).trim()}` : '',
+      live_status: 'live',
+      image: `/img/${id[1]}.jpg`,
+    });
+  }
   return cams;
+}
+
+/** One camera per road in turn, so 9 captures aren't all from the same bridge. */
+function interleaveByRoad(cams) {
+  const groups = new Map();
+  for (const c of cams) {
+    const road = c.name.split(':')[0].trim().toLowerCase();
+    if (!groups.has(road)) groups.set(road, []);
+    groups.get(road).push(c);
+  }
+  const lists = [...groups.values()];
+  const out = [];
+  for (let i = 0; out.length < cams.length; i++) {
+    for (const l of lists) if (i < l.length) out.push(l[i]);
+  }
+  return out;
+}
+
+async function getPageCams(pageUrl) {
+  const u = new URL(pageUrl, BASE);
+  if (u.origin !== BASE) throw new Error(`unexpected page host ${u.origin}`);
+  const cams = await cachedApi(pageCache, u.pathname, CAM_TTL, u.pathname, parseCamPage, true);
+  if (!cams.length) console.warn(`[search] found no cameras on ${u.pathname} (page layout changed?)`);
+  return interleaveByRoad(cams);
 }
 
 /** City/place -> coordinates (+ state), using OpenStreetMap Nominatim. */
@@ -148,13 +248,57 @@ async function geocode(place, state) {
   } catch (err) {
     console.warn('geocode failed:', err.message);
   }
-  geoCache.set(key, out);
+  if (out) geoCache.set(key, out); // only remember successes, so a hiccup doesn't stick
   return out;
 }
 
 /* ---------- search ---------- */
 
-async function search(raw, wanted, deps = { getCams, geocode }) {
+// which kinds of named place win when several match (lower = better)
+const KIND_PREF = { city: 0, bridge: 1, pass: 1, tunnel: 1, airport: 1, destination: 1, corridor: 2, metro: 3 };
+
+/** Entities (cities, bridges, passes, corridors...) that match what was typed, best first. */
+function rankEntities(entities, place) {
+  const need = tokens(place);
+  if (!need.length) return [];
+  const want = need.join(' ');
+  const out = [];
+  for (const e of entities) {
+    if (!(e.cam_count > 0)) continue;
+    const nameT = tokens(e.name);
+    const have = new Set([...nameT, ...tokens(e.route || '')]);
+    if (!need.every((t) => have.has(t))) continue;
+    const exact = nameT.join(' ') === want;
+    const score = (exact ? 0 : 10) + (KIND_PREF[e.kind] ?? 2) + (exact ? 0 : nameT.length - need.length);
+    out.push({ e, score });
+  }
+  return out.sort((a, b) => a.score - b.score || b.e.cam_count - a.e.cam_count).map((x) => x.e);
+}
+
+/** Cameras for the best-matching entities (at most 3 requests, stops once there are enough). */
+async function entityCams(entities, place, deps) {
+  const seen = new Set();
+  const cams = [];
+  for (const e of rankEntities(entities, place).slice(0, 3)) {
+    let list;
+    try {
+      list = e.kind === 'city' && e.page && deps.getPageCams ? await deps.getPageCams(e.page) : await deps.getEntityCams(e.slug);
+    } catch (err) {
+      if (cams.length) break; // keep what we already have
+      throw err;
+    }
+    for (const c of list) {
+      if (c.live_status === 'dead' || seen.has(c.id)) continue;
+      seen.add(c.id);
+      cams.push(c);
+    }
+    if (cams.length >= MAX_CAPTURES) break;
+  }
+  // live cameras first, otherwise keep the entity order (best match first)
+  return cams.sort((a, b) => (a.live_status === 'live' ? 0 : 1) - (b.live_status === 'live' ? 0 : 1));
+}
+
+async function search(raw, wanted, deps = { getCams, geocode, getEntities, getEntityCams, getPageCams }) {
   const { place, state: given } = parseQuery(raw);
   if (!place && !given) throw { status: 400, error: 'empty' };
   const looksLikeRoad = ROAD_RE.test(place);
@@ -168,23 +312,39 @@ async function search(raw, wanted, deps = { getCams, geocode }) {
     if (!state || !CODES.has(state)) return { label: place.toLowerCase(), total: 0, cameras: [] };
   }
 
-  const cams = (await deps.getCams(state)).filter((c) => c.live_status !== 'dead');
+  let picked = [];
+  let how = 'none';
 
-  const byDistance = async () => {
-    geo = geo || (await deps.geocode(place, state));
-    if (!geo) return [];
-    return cams
-      .map((c) => ({ c, d: km(geo.lat, geo.lng, c.lat, c.lng) }))
-      .filter((x) => x.d <= NEAR_KM)
-      .sort((a, b) => a.d - b.d || liveFirst(a.c, b.c))
-      .map((x) => x.c);
-  };
-  const byText = () => textMatch(cams, place).sort(liveFirst);
+  // 1) named places the API knows about: cities, bridges, passes, highway corridors...
+  //    (asking for an entity gets around the API's 200-cameras-per-state cap)
+  if (place && deps.getEntities && deps.getEntityCams) {
+    try {
+      picked = await entityCams(await deps.getEntities(state), place, deps);
+      if (picked.length) how = 'entity';
+    } catch (err) {
+      console.warn(`[search] entity lookup failed: ${err.message || err}`);
+    }
+  }
 
-  let picked;
-  if (!place) picked = cams.slice().sort(liveFirst);
-  else if (looksLikeRoad) picked = byText().length ? byText() : await byDistance();
-  else picked = (await byDistance()).length ? await byDistance() : byText();
+  // 2) fallback: the state's camera list (the API only returns ~200 of them)
+  if (!picked.length) {
+    how = 'state-list';
+    const cams = (await deps.getCams(state)).filter((c) => c.live_status !== 'dead');
+    const byDistance = async () => {
+      geo = geo || (await deps.geocode(place, state));
+      if (!geo) return [];
+      return cams
+        .map((c) => ({ c, d: km(geo.lat, geo.lng, c.lat, c.lng) }))
+        .filter((x) => x.d <= NEAR_KM)
+        .sort((a, b) => a.d - b.d || liveFirst(a.c, b.c))
+        .map((x) => x.c);
+    };
+    const byText = () => textMatch(cams, place).sort(liveFirst);
+    if (!place) picked = cams.slice().sort(liveFirst);
+    else if (looksLikeRoad) picked = byText().length ? byText() : await byDistance();
+    else picked = (await byDistance()).length ? await byDistance() : byText();
+  }
+  console.log(`[search] "${raw}" -> place="${place}" state=${state} via=${how} picked=${picked.length}`);
 
   const label = (place ? `${place}, ${state}` : NAME_BY_CODE[state]).toLowerCase();
   const n = Math.min(Math.max(parseInt(wanted, 10) || MAX_CAPTURES, 1), MAX_CAPTURES);
@@ -209,7 +369,7 @@ async function search(raw, wanted, deps = { getCams, geocode }) {
 
 const INDEX_TTL = 30 * 60_000;
 const MAX_SUGGESTIONS = 10;
-// every state's cameras, loaded once in the background so suggestions can search across all of them
+// every state's named places (entities), loaded once in the background so suggestions can search across all of them
 const index = { at: 0, loading: null, byState: new Map(), failed: new Set() };
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -217,10 +377,14 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 async function loadState(s) {
   for (let attempt = 1; attempt <= 3; attempt++) {
     try {
-      index.byState.set(s, (await getCams(s)).filter((c) => c.live_status !== 'dead'));
+      index.byState.set(s, await getEntities(s));
       index.failed.delete(s);
       return;
     } catch (err) {
+      if (err.status === 429) {
+        index.failed.add(s); // rate limited: don't hammer, the next warm round retries later
+        return;
+      }
       if (err.status === 400 || err.status === 404) {
         index.byState.set(s, []); // the API simply doesn't carry this state
         index.failed.delete(s);
@@ -242,11 +406,14 @@ function warmIndex() {
   index.loading = (async () => {
     // a quick retry round only re-loads the states that failed; otherwise load everything
     const queue = index.failed.size && index.byState.size ? [...index.failed] : [...CODES];
-    await Promise.all(
-      Array.from({ length: 4 }, async () => {
-        while (queue.length) await loadState(queue.shift());
-      }),
-    );
+    // one state at a time with a pause, and stop early if the API told us to slow down
+    while (queue.length && Date.now() >= cooldownUntil) {
+      const s = queue.shift();
+      const cached = entityCache.get(s);
+      await loadState(s);
+      if (!cached) await sleep(500);
+    }
+    for (const s of queue) index.failed.add(s);
     index.at = index.failed.size ? Date.now() - INDEX_TTL + 2 * 60_000 : Date.now();
   })().finally(() => {
     index.loading = null;
@@ -351,38 +518,25 @@ function buildSuggestions(raw, byState, cities, filterStates) {
     }
   }
 
-  // highways, counted across each state's cameras
-  const routes = new Map();
-  for (const [code, cams] of byState) {
-    for (const c of cams) {
-      if (!c.route || !ROAD_RE.test(c.route) || !prefixMatch(qTokens, c.route)) continue;
-      const k = `${code}|${c.route}`;
-      routes.set(k, (routes.get(k) || 0) + 1);
+  // named places from the camera site's own list: cities, bridges, passes, tunnels, highway corridors...
+  const kindLabel = (kind) => (kind === 'city' ? 'City' : kind === 'corridor' ? 'Highway' : 'Location');
+  const places = [];
+  for (const [code, entities] of byState) {
+    for (const e of entities) {
+      if (!(e.cam_count > 0) || !prefixMatch(qTokens, `${e.name} ${e.route || ''}`)) continue;
+      places.push({ e, code, rank: e.name.toLowerCase().startsWith(ql) ? 0 : 1 });
     }
   }
-  [...routes.entries()]
-    .sort((a, b) => b[1] - a[1])
-    .slice(0, 3)
-    .forEach(([k]) => {
-      const [code, route] = k.split('|');
-      add({ kind: 'Highway', label: route, region: titleCase(NAME_BY_CODE[code]), query: `${route}, ${code}` });
-    });
-
-  // individual camera locations (streets, ramps, bridges...)
-  const nq = norm(ql).trim();
-  const locations = [];
-  for (const [code, cams] of byState) {
-    if (ql.length < 3) break; // two letters match too much ("se" is in "236th St SE")
-    for (const c of cams) {
-      if (prefixMatch(qTokens, `${c.name} ${c.route || ''}`)) {
-        locations.push({ c, code, rank: norm(c.name).startsWith(nq) ? 0 : 1 });
-      }
-    }
-  }
-  locations.sort((a, b) => a.rank - b.rank || a.c.name.localeCompare(b.c.name));
-  for (const { c, code } of locations) {
+  places.sort(
+    (a, b) =>
+      a.rank - b.rank ||
+      (KIND_PREF[a.e.kind] ?? 2) - (KIND_PREF[b.e.kind] ?? 2) ||
+      b.e.cam_count - a.e.cam_count ||
+      a.e.name.localeCompare(b.e.name),
+  );
+  for (const { e, code } of places) {
     if (out.length >= MAX_SUGGESTIONS) break;
-    add({ kind: 'Location', label: c.name, region: titleCase(NAME_BY_CODE[code]), query: `${c.name}, ${code}` });
+    add({ kind: kindLabel(e.kind), label: e.name, region: titleCase(NAME_BY_CODE[code]), query: `${e.name}, ${code}` });
   }
   return out.slice(0, MAX_SUGGESTIONS);
 }
@@ -399,6 +553,59 @@ async function suggest(raw, debug = false) {
   return debug
     ? { suggestions, citiesFromPhoton: cities, statesLoaded: index.byState.size, failedStates: [...index.failed] }
     : suggestions;
+}
+
+/* ---------- camera pictures ---------- */
+
+const imgCache = new Map(); // id -> { at, type, buf }
+let imgActive = 0;
+const imgWaiters = [];
+
+/** At most 3 picture downloads at a time, so a page of 9 cameras doesn't hit the site all at once. */
+async function withImgSlot(fn) {
+  if (imgActive >= 3) await new Promise((r) => imgWaiters.push(r));
+  imgActive++;
+  try {
+    return await fn();
+  } finally {
+    imgActive--;
+    const next = imgWaiters.shift();
+    if (next) next();
+  }
+}
+
+/** Fetches one camera picture (with a short cache and a couple of retries), logging why it fails. */
+async function getImage(id) {
+  const hit = imgCache.get(id);
+  if (hit && Date.now() - hit.at < 20_000) return hit;
+  return withImgSlot(async () => {
+    let lastStatus = 0;
+    for (let attempt = 1; attempt <= 3; attempt++) {
+      try {
+        const up = await fetch(`${BASE}/img/${id}.jpg`, {
+          headers: { 'User-Agent': UA, Accept: 'image/jpeg,image/*;q=0.8', Referer: `${BASE}/` },
+          signal: AbortSignal.timeout(15_000),
+        });
+        lastStatus = up.status;
+        const type = up.headers.get('content-type') || '';
+        if (up.ok && type.startsWith('image/')) {
+          const pic = { at: Date.now(), type, buf: Buffer.from(await up.arrayBuffer()) };
+          if (imgCache.size > 200) imgCache.clear();
+          imgCache.set(id, pic);
+          return pic;
+        }
+        console.warn(`[img] ${id}: upstream answered ${up.status} ${type || '(no content-type)'}`);
+        if (up.status !== 429 && up.status < 500) break; // retrying won't help
+      } catch (err) {
+        console.warn(`[img] ${id}: ${err.message || err}`);
+      }
+      await sleep(400 * attempt);
+    }
+    const err = new Error(`image ${id} failed (${lastStatus})`);
+    err.status = 502;
+    err.error = 'upstream_image';
+    throw err;
+  });
 }
 
 /* ---------- http ---------- */
@@ -431,16 +638,9 @@ const server = http.createServer(async (req, res) => {
     }
     const img = /^\/api\/img\/(\d+)\.jpg$/.exec(url.pathname);
     if (img) {
-      const up = await fetch(`${BASE}/img/${img[1]}.jpg`, {
-        headers: { 'User-Agent': UA },
-        signal: AbortSignal.timeout(15_000),
-      });
-      if (!up.ok) return sendJson(res, 502, { error: 'upstream_image' });
-      res.writeHead(200, {
-        'Content-Type': up.headers.get('content-type') || 'image/jpeg',
-        'Cache-Control': 'public, max-age=30',
-      });
-      return res.end(Buffer.from(await up.arrayBuffer()));
+      const pic = await getImage(img[1]);
+      res.writeHead(200, { 'Content-Type': pic.type, 'Cache-Control': 'public, max-age=30' });
+      return res.end(pic.buf);
     }
     return sendJson(res, 404, { error: 'not_found' });
   } catch (err) {
@@ -457,4 +657,4 @@ if (require.main === module) {
   });
 }
 
-module.exports = { parseQuery, textMatch, search, norm, buildSuggestions, suggest, index };
+module.exports = { parseCamPage, interleaveByRoad, rankEntities, parseQuery, textMatch, search, norm, buildSuggestions, suggest, index };

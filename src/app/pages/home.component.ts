@@ -19,7 +19,7 @@ import { MomentService } from '../moment.service';
         <div class="fields">
           <div class="field dest">
             <label class="label" for="destination">find a city, specific highway, or street</label>
-            <p class="hint" id="dest-hint">locations from 22 states in the united states are available.</p>
+            <p class="hint" id="dest-hint">viewable destinations may be limited based on live camera availability.</p>
             <app-destination-input
               inputId="destination"
               [(value)]="destination"
