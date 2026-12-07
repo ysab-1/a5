@@ -26,7 +26,8 @@ import { Capture } from './models';
     .card { margin: 0; }
     .frame {
       position: relative;
-      aspect-ratio: 292 / 230;
+      /* the grid sets --ar so every layout fills the same footprint; 292 / 230 is the 3 x 3 default */
+      aspect-ratio: var(--ar, 292 / 230);
       overflow: hidden;
       background: rgba(95, 92, 85, 0.25);
       border-radius: 2px;

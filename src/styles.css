@@ -61,3 +61,23 @@ h1[tabindex='-1']:focus { outline: none; }
   z-index: 10;
 }
 .skip-link:focus { top: 12px; }
+
+/* Page-to-page crossfade (the router starts a view transition on every navigation). */
+::view-transition-old(root),
+::view-transition-new(root) {
+  animation-duration: 0.7s;
+  animation-timing-function: ease-in-out;
+}
+
+/* Browsers without view transitions can't crossfade, so the new page at least fades in. */
+@supports not (view-transition-name: none) {
+  main { animation: page-in 0.7s ease-in-out both; }
+}
+@keyframes page-in { from { opacity: 0; } to { opacity: 1; } }
+
+@media (prefers-reduced-motion: reduce) {
+  ::view-transition-group(*),
+  ::view-transition-old(*),
+  ::view-transition-new(*) { animation: none !important; }
+  main { animation: none !important; }
+}

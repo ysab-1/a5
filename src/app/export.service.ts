@@ -2,13 +2,11 @@ import { Injectable } from '@angular/core';
 import { drawGradient } from './gradient-config';
 import { attributions, formatMomentTitle } from './format';
 import { Moment } from './models';
+import { CELL, FOOTPRINT_H, FOOTPRINT_W, GRID_GAP, layoutFor, rowsOf } from './grid-layout';
 
 // Layout copied from the "captures saved" frame in Figma (1440 wide).
 const W = 1440;
 const X0 = 80;
-const CELL_W = 292;
-const CELL_H = 230;
-const GAP = 24;
 const TOP = 147;
 const LABEL_X = 1036;
 const BOTTOM = 139;
@@ -16,7 +14,7 @@ const SCALE = 2; // render at 2x so the PNG stays sharp
 
 @Injectable({ providedIn: 'root' })
 export class ExportService {
-  /** Draws the moment (title, 3-wide grid, numbered labels, gradient) and downloads it as a PNG. */
+  /** Draws the moment (title, captures laid out as on screen, numbered labels, gradient) and downloads it as a PNG. */
   async savePng(moment: Moment, images: (HTMLImageElement | null)[]): Promise<void> {
     await Promise.all([
       document.fonts.load('400 20px "Averia Serif Libre"'),
@@ -24,9 +22,12 @@ export class ExportService {
       document.fonts.load('300 12px "Averia Serif Libre"'),
     ]);
 
-    const n = moment.captures.length;
-    const rows = Math.ceil(n / 3);
-    const H = TOP + rows * CELL_H + (rows - 1) * GAP + BOTTOM;
+    const n = Math.min(9, moment.captures.length);
+    const layout = layoutFor(n);
+    const cell = CELL[layout.master];
+    // every layout fills the same footprint, so the saved image is the same size for any number of captures
+    const fine = (FOOTPRINT_W - (layout.fineCols - 1) * GRID_GAP) / layout.fineCols;
+    const H = TOP + FOOTPRINT_H + BOTTOM;
 
     const canvas = document.createElement('canvas');
     canvas.width = W * SCALE;
@@ -42,30 +43,27 @@ export class ExportService {
     ctx.font = '400 20px "Averia Serif Libre", Georgia, serif';
     ctx.fillText(formatMomentTitle(moment), X0, 118);
 
-    ctx.font = '300 18px "Averia Serif Libre", Georgia, serif';
     for (let i = 0; i < n; i++) {
-      const row = Math.floor(i / 3);
-      const col = i % 3;
-      const x = X0 + col * (CELL_W + GAP);
-      const y = TOP + row * (CELL_H + GAP);
+      const { row, col } = layout.slots[i];
+      const x = X0 + (col - 1) * (fine + GRID_GAP);
+      const y = TOP + (row - 1) * (cell.h + GRID_GAP);
 
       ctx.fillStyle = 'rgba(95, 92, 85, 0.25)';
-      ctx.fillRect(x, y, CELL_W, CELL_H);
+      ctx.fillRect(x, y, cell.w, cell.h);
       const img = images[i];
-      if (img && img.naturalWidth > 0) this.drawCover(ctx, img, x, y, CELL_W, CELL_H);
+      if (img && img.naturalWidth > 0) this.drawCover(ctx, img, x, y, cell.w, cell.h);
     }
 
     // numbered labels sit to the right of each row, bottom-aligned with the row
     ctx.fillStyle = '#2D2B27';
     ctx.font = '300 18px "Averia Serif Libre", Georgia, serif';
-    for (let row = 0; row < rows; row++) {
-      const first = row * 3;
-      const items = moment.captures.slice(first, first + 3);
-      const rowBottom = TOP + row * (CELL_H + GAP) + CELL_H;
-      items.forEach((c, k) => {
-        const baseline = rowBottom - 9 - (items.length - 1 - k) * 22;
-        ctx.fillText(`${first + k + 1}. ${c.label}`, LABEL_X, baseline, W - LABEL_X - 24);
-      });
+    for (const r of rowsOf(layout)) {
+      const rowBottom = TOP + (r.row - 1) * (cell.h + GRID_GAP) + cell.h;
+      for (let k = 0; k < r.count; k++) {
+        const c = moment.captures[r.start - 1 + k];
+        const baseline = rowBottom - 9 - (r.count - 1 - k) * 22;
+        ctx.fillText(`${r.start + k}. ${c.label}`, LABEL_X, baseline, W - LABEL_X - 24);
+      }
     }
 
     // the API asks us to keep each camera's attribution
