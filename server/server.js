@@ -7,7 +7,7 @@
  * lets the "save this moment" button export the images to a PNG (a canvas refuses to
  * export images that came from another origin).
  *
- *   GET /api/search?q=seattle,%20wa&n=9   -> { label, total, cameras: [...] }
+ *   GET /api/search?q=seattle,%20wa&n=9   -> { label, timeZone, total, cameras: [...] }
  *   GET /api/img/13990.jpg                -> the camera's current snapshot
  */
 const http = require('http');
@@ -252,6 +252,60 @@ async function geocode(place, state) {
   return out;
 }
 
+/* ---------- time zones ---------- */
+
+const ET = 'America/New_York';
+const CT = 'America/Chicago';
+const MT = 'America/Denver';
+const PT = 'America/Los_Angeles';
+
+// the zone most of each state is in; split states are refined by coordinates in zoneFor()
+const STATE_ZONE = {
+  AL: CT, AK: 'America/Anchorage', AZ: 'America/Phoenix', AR: CT, CA: PT, CO: MT, CT: ET, DE: ET, DC: ET,
+  FL: ET, GA: ET, HI: 'Pacific/Honolulu', ID: MT, IL: CT, IN: ET, IA: CT, KS: CT, KY: ET, LA: CT, ME: ET,
+  MD: ET, MA: ET, MI: ET, MN: CT, MS: CT, MO: CT, MT: MT, NE: CT, NV: PT, NH: ET, NJ: ET, NM: MT, NY: ET,
+  NC: ET, ND: CT, OH: ET, OK: CT, OR: PT, PA: ET, RI: ET, SC: ET, SD: CT, TN: CT, TX: CT, UT: MT, VT: ET,
+  VA: ET, WA: PT, WV: ET, WI: CT, WY: MT,
+};
+const SPLIT_ZONE_STATES = new Set(['TX', 'FL', 'TN', 'KY', 'IN', 'MI', 'KS', 'NE', 'ND', 'SD', 'OR', 'ID', 'NV']);
+
+/** IANA time zone for a place in a US state. `pt` ({lat, lng}) only matters for states split across zones. */
+function zoneFor(state, pt) {
+  const base = STATE_ZONE[state] || null;
+  if (!pt || !Number.isFinite(pt.lat) || !Number.isFinite(pt.lng)) return base;
+  const { lat, lng } = pt;
+  switch (state) {
+    case 'TX': return lng < -104.9 ? MT : CT; // El Paso
+    case 'FL': return lng < -85.2 ? CT : ET; // the panhandle
+    case 'TN': return lng > -85.5 ? ET : CT; // east Tennessee
+    case 'KY': return lng < -86.0 ? CT : ET; // western Kentucky
+    case 'IN': return lng < -87.0 && (lat > 41.2 || lat < 38.4) ? CT : ET; // Gary / Evansville areas
+    case 'MI': return lat > 45.5 && lng < -87.55 ? CT : ET; // western Upper Peninsula
+    case 'KS': return lng < -101.8 ? MT : CT;
+    case 'NE': return lng < -101.5 ? MT : CT; // the panhandle
+    case 'ND': return lat < 47.0 && lng < -101.8 ? MT : CT; // southwest
+    case 'SD': return lng < -100.4 ? MT : CT; // west river
+    case 'OR': return lng > -117.0 && lat < 44.5 ? MT : PT; // Malheur County
+    case 'ID': return lat > 45.5 ? PT : MT; // the panhandle
+    case 'NV': return lat > 40.6 && lng > -114.3 ? MT : PT; // West Wendover
+    default: return base;
+  }
+}
+
+/** Where the results are, for split states: the middle of the cameras, else the geocoded place. */
+async function placePoint(state, place, cams, geo, deps) {
+  if (!place || !SPLIT_ZONE_STATES.has(state)) return null;
+  const pts = cams.filter((c) => Number.isFinite(c.lat) && Number.isFinite(c.lng));
+  if (pts.length) {
+    return { lat: pts.reduce((a, c) => a + c.lat, 0) / pts.length, lng: pts.reduce((a, c) => a + c.lng, 0) / pts.length };
+  }
+  try {
+    return geo || (deps.geocode ? await deps.geocode(place, state) : null);
+  } catch {
+    return null;
+  }
+}
+
 /* ---------- search ---------- */
 
 // which kinds of named place win when several match (lower = better)
@@ -348,8 +402,10 @@ async function search(raw, wanted, deps = { getCams, geocode, getEntities, getEn
 
   const label = (place ? `${place}, ${state}` : NAME_BY_CODE[state]).toLowerCase();
   const n = Math.min(Math.max(parseInt(wanted, 10) || MAX_CAPTURES, 1), MAX_CAPTURES);
+  const timeZone = zoneFor(state, await placePoint(state, place, picked.slice(0, n), geo, deps));
   return {
     label,
+    timeZone,
     total: Math.min(picked.length, MAX_CAPTURES),
     cameras: picked.slice(0, n).map((c) => {
       const m = /\/img\/(\d+)\.jpg/.exec(c.image || '');
@@ -657,4 +713,4 @@ if (require.main === module) {
   });
 }
 
-module.exports = { parseCamPage, interleaveByRoad, rankEntities, parseQuery, textMatch, search, norm, buildSuggestions, suggest, index };
+module.exports = { zoneFor, parseCamPage, interleaveByRoad, rankEntities, parseQuery, textMatch, search, norm, buildSuggestions, suggest, index };

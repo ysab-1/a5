@@ -50,6 +50,7 @@ export class MomentService {
 
       this.moment.set({
         label: res.label,
+        timeZone: res.timeZone ?? null,
         capturedAt: new Date(),
         captures: res.cameras.map((c) => ({
           id: c.id,
