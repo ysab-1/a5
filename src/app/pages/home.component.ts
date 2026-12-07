@@ -3,12 +3,13 @@ import { FormsModule } from '@angular/forms';
 import { Router } from '@angular/router';
 import { GlassButtonComponent } from '../glass-button.component';
 import { FocusOnInitDirective } from '../focus-on-init.directive';
+import { DestinationInputComponent } from '../destination-input.component';
 import { MomentService } from '../moment.service';
 
 @Component({
   selector: 'app-home',
   standalone: true,
-  imports: [FormsModule, GlassButtonComponent, FocusOnInitDirective],
+  imports: [FormsModule, GlassButtonComponent, FocusOnInitDirective, DestinationInputComponent],
   template: `
     <main id="main" class="home">
       <h1 class="title" tabindex="-1" appFocusOnInit>missing home?</h1>
@@ -19,16 +20,12 @@ import { MomentService } from '../moment.service';
           <div class="field dest">
             <label class="label" for="destination">find a city, specific highway, or street</label>
             <p class="hint" id="dest-hint">locations from 22 states in the united states are available.</p>
-            <input
-              id="destination"
-              name="destination"
-              type="text"
-              autocomplete="off"
-              placeholder="type your destination"
-              [(ngModel)]="destination"
-              (ngModelChange)="clearError()"
-              [attr.aria-describedby]="destError() ? 'dest-hint dest-error' : 'dest-hint'"
-              [attr.aria-invalid]="destError() ? 'true' : null"
+            <app-destination-input
+              inputId="destination"
+              [(value)]="destination"
+              (valueChange)="clearError()"
+              [describedBy]="destError() ? 'dest-hint dest-error' : 'dest-hint'"
+              [invalid]="!!destError()"
             />
             @if (destError(); as message) {
               <p class="error" id="dest-error" role="alert">{{ message }}</p>
@@ -90,7 +87,7 @@ import { MomentService } from '../moment.service';
     .label { display: block; font-size: 18px; font-weight: 300; }
     .hint { font-size: 12px; font-weight: 300; line-height: 1.4; color: var(--stone-deep); margin: 2px 0 10px; max-width: 560px; }
 
-    input, select {
+    select {
       width: 100%;
       height: 44px;
       padding: 0 14px;
@@ -102,9 +99,8 @@ import { MomentService } from '../moment.service';
       box-shadow: inset 0 2px 5px rgba(45, 43, 39, 0.07), 0 1px 0 rgba(255, 255, 255, 0.45);
       transition: background-color 0.2s ease, box-shadow 0.2s ease;
     }
-    input::placeholder { color: var(--stone-deep); opacity: 1; }
-    input:hover, select:hover { background-color: rgba(142, 138, 127, 0.16); }
-    input:focus-visible, select:focus-visible { outline: 3px solid var(--olive-hover); outline-offset: 2px; }
+    select:hover { background-color: rgba(142, 138, 127, 0.16); }
+    select:focus-visible { outline: 3px solid var(--olive-hover); outline-offset: 2px; }
     [aria-invalid='true'] { border-color: var(--rose-deep); }
 
     .count-row { display: flex; align-items: center; gap: 16px; flex-wrap: wrap; }

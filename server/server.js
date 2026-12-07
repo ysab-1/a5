@@ -2,9 +2,10 @@
 /**
  * see u at home - tiny relay server (no npm dependencies, needs Node 18+).
  *
- * the LiveTrafficCam API sends no CORS headers, so a browser app can't call
- * it directly. This server calls it and also relays each camera snapshot, which
- * lets the "save this moment" button export the images to a PNG.
+ * The LiveTrafficCam API sends no CORS headers, so a browser app can't call
+ * it directly. This server calls it for us and also relays each camera snapshot, which
+ * lets the "save this moment" button export the images to a PNG (a canvas refuses to
+ * export images that came from another origin).
  *
  *   GET /api/search?q=seattle,%20wa&n=9   -> { label, total, cameras: [...] }
  *   GET /api/img/13990.jpg                -> the camera's current snapshot
@@ -12,7 +13,7 @@
 const http = require('http');
 
 const BASE = 'https://livetrafficcam.com';
-const UA = 'see-u-at-home/1.0 (INF 133 A5)';
+const UA = 'see-u-at-home/1.0 (UCI INF 133 student project)';
 const PORT = process.env.PORT || 3000;
 const MAX_CAPTURES = 9;
 const NEAR_KM = 40;
@@ -100,7 +101,7 @@ function km(aLat, aLng, bLat, bLng) {
 const liveFirst = (a, b) =>
   (a.live_status === 'live' ? 0 : 1) - (b.live_status === 'live' ? 0 : 1) || a.name.localeCompare(b.name);
 
-/* ---------- upstream calls ---------- */
+/* ---------- upstream calls (cached briefly) ---------- */
 
 const camCache = new Map(); // state -> { at, cams }
 const geoCache = new Map(); // "place|state" -> result
@@ -200,6 +201,159 @@ async function search(raw, wanted, deps = { getCams, geocode }) {
   };
 }
 
+/* ---------- autocomplete ---------- */
+
+const INDEX_TTL = 30 * 60_000;
+// every state's cameras, loaded once in the background so suggestions can search across all of them
+const index = { at: 0, loading: null, byState: new Map() };
+
+function warmIndex() {
+  if (index.loading) return index.loading;
+  if (index.at && Date.now() - index.at < INDEX_TTL) return Promise.resolve();
+  index.loading = (async () => {
+    const queue = [...CODES];
+    let failed = false;
+    const worker = async () => {
+      while (queue.length) {
+        const s = queue.shift();
+        try {
+          index.byState.set(s, (await getCams(s)).filter((c) => c.live_status !== 'dead'));
+        } catch {
+          failed = true; // keep any older copy; retry sooner
+        }
+      }
+    };
+    await Promise.all([worker(), worker(), worker()]);
+    index.at = failed ? Date.now() - INDEX_TTL + 2 * 60_000 : Date.now();
+  })().finally(() => {
+    index.loading = null;
+  });
+  return index.loading;
+}
+
+const titleCase = (s) => s.replace(/\b\w/g, (m) => m.toUpperCase());
+
+const cityCache = new Map();
+
+/**
+ * City names for a typed prefix, from the public Photon geocoder (built for search-as-you-type;
+ * Nominatim's usage policy does not allow autocomplete). Best effort: any failure just means no cities.
+ */
+async function lookupCities(q) {
+  const key = q.toLowerCase();
+  if (cityCache.has(key)) return cityCache.get(key);
+  try {
+    const url = new URL('https://photon.komoot.io/api/');
+    url.searchParams.set('q', q);
+    url.searchParams.set('limit', '8');
+    url.searchParams.set('lang', 'en');
+    url.searchParams.set('bbox', '-179,18,-66,72');
+    url.searchParams.set('osm_tag', 'place');
+    const res = await fetch(url, { headers: { 'User-Agent': UA }, signal: AbortSignal.timeout(2500) });
+    if (!res.ok) return [];
+    const out = [];
+    const seen = new Set();
+    for (const f of (await res.json()).features || []) {
+      const p = f.properties || {};
+      const code = p.countrycode === 'US' ? STATES[String(p.state || '').toLowerCase()] : null;
+      const isCity = p.type === 'city' || ['city', 'town'].includes(p.osm_value);
+      const k = `${p.name}|${code}`;
+      if (!code || !p.name || !isCity || seen.has(k)) continue;
+      seen.add(k);
+      out.push({ name: p.name, code });
+    }
+    if (cityCache.size > 500) cityCache.clear();
+    cityCache.set(key, out);
+    return out;
+  } catch {
+    return [];
+  }
+}
+
+const prefixMatch = (qTokens, text) => {
+  const have = tokens(text);
+  return qTokens.every((q) => have.some((w) => w.startsWith(q)));
+};
+
+/**
+ * Pure function (easy to test): turns what's typed into up to 8 suggestions.
+ * Each has a `query` that the search endpoint already understands.
+ */
+function buildSuggestions(raw, byState, cities, filterStates) {
+  const ql = String(raw || '').trim().toLowerCase();
+  if (ql.length < 2) return [];
+  const qTokens = tokens(ql);
+  if (!qTokens.length) return [];
+  const hasCams = (code) => !filterStates || (byState.get(code) || []).length > 0;
+  const out = [];
+  const seen = new Set();
+  const add = (s) => {
+    const k = `${s.kind}|${s.query.toLowerCase()}`;
+    if (!seen.has(k)) {
+      seen.add(k);
+      out.push(s);
+    }
+  };
+
+  // cities
+  for (const c of cities.filter((c) => hasCams(c.code)).slice(0, 2)) {
+    add({ kind: 'City', label: c.name, region: titleCase(NAME_BY_CODE[c.code]), query: `${c.name}, ${c.code}` });
+  }
+
+  // states
+  let states = 0;
+  for (const [name, code] of Object.entries(STATES)) {
+    if (states >= 2) break;
+    if ((name.startsWith(ql) || code.toLowerCase() === ql) && hasCams(code)) {
+      add({ kind: 'State', label: titleCase(name), region: '', query: titleCase(name) });
+      states++;
+    }
+  }
+
+  // highways, counted across each state's cameras
+  const routes = new Map();
+  for (const [code, cams] of byState) {
+    for (const c of cams) {
+      if (!c.route || !ROAD_RE.test(c.route) || !prefixMatch(qTokens, c.route)) continue;
+      const k = `${code}|${c.route}`;
+      routes.set(k, (routes.get(k) || 0) + 1);
+    }
+  }
+  [...routes.entries()]
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, 2)
+    .forEach(([k]) => {
+      const [code, route] = k.split('|');
+      add({ kind: 'Highway', label: route, region: titleCase(NAME_BY_CODE[code]), query: `${route}, ${code}` });
+    });
+
+  // individual camera locations (streets, ramps, bridges...)
+  const nq = norm(ql).trim();
+  const locations = [];
+  for (const [code, cams] of byState) {
+    if (ql.length < 3) break; // two letters match too much ("se" is in "236th St SE")
+    for (const c of cams) {
+      if (prefixMatch(qTokens, `${c.name} ${c.route || ''}`)) {
+        locations.push({ c, code, rank: norm(c.name).startsWith(nq) ? 0 : 1 });
+      }
+    }
+  }
+  locations.sort((a, b) => a.rank - b.rank || a.c.name.localeCompare(b.c.name));
+  for (const { c, code } of locations) {
+    if (out.length >= 8) break;
+    add({ kind: 'Location', label: c.name, region: titleCase(NAME_BY_CODE[code]), query: `${c.name}, ${code}` });
+  }
+  return out.slice(0, 8);
+}
+
+async function suggest(raw) {
+  const q = String(raw || '').trim();
+  if (q.length < 2) return [];
+  warmIndex().catch(() => {});
+  const cities = q.length >= 3 ? await lookupCities(q) : [];
+  return buildSuggestions(q, index.byState, cities, index.at > 0);
+}
+
 /* ---------- http ---------- */
 
 function sendJson(res, status, body) {
@@ -211,6 +365,9 @@ const server = http.createServer(async (req, res) => {
   res.setHeader('Access-Control-Allow-Origin', '*');
   const url = new URL(req.url, 'http://localhost');
   try {
+    if (url.pathname === '/api/suggest') {
+      return sendJson(res, 200, await suggest(url.searchParams.get('q')));
+    }
     if (url.pathname === '/api/search') {
       return sendJson(res, 200, await search(url.searchParams.get('q'), url.searchParams.get('n')));
     }
@@ -236,7 +393,10 @@ const server = http.createServer(async (req, res) => {
 });
 
 if (require.main === module) {
-  server.listen(PORT, () => console.log(`see u at home relay listening on http://localhost:${PORT}`));
+  server.listen(PORT, () => {
+    console.log(`see u at home relay listening on http://localhost:${PORT}`);
+    warmIndex().catch(() => {}); // start loading every state's cameras for autocomplete
+  });
 }
 
-module.exports = { parseQuery, textMatch, search, norm };
+module.exports = { parseQuery, textMatch, search, norm, buildSuggestions };
